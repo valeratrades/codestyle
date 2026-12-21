@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, path::Path};
 
-use syn::{Block, Expr, ExprCall, ExprMacro, ExprReturn, Item, ItemMod, ItemUse, Macro, Stmt, UseTree, spanned::Spanned, visit::Visit};
+use syn::{Block, Expr, ExprCall, ExprMacro, ExprReturn, Item, ItemMod, Macro, Stmt, UseTree, spanned::Spanned, visit::Visit};
 
 use super::{Fix, Violation, path_rewrite::span_to_byte, skip::SkipVisitor};
 
@@ -37,32 +37,31 @@ impl Scope {
 		};
 		for item in items {
 			if let Item::Use(use_item) = item {
-				scope.scan_use(content, use_item, &use_item.tree, "");
+				let start = span_to_byte(content, use_item.span().start()).expect("span from the parsed content");
+				let end = span_to_byte(content, use_item.span().end()).expect("span from the parsed content");
+				let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
+				let indent: String = content[line_start..start].chars().take_while(|c| c.is_whitespace()).collect();
+				scope.scan_use((end, &indent), &use_item.tree, "");
 			}
 		}
 		scope
 	}
 
-	fn scan_use(&mut self, content: &str, use_item: &ItemUse, tree: &UseTree, prefix: &str) {
+	/// `after`: byte after the `use` item and its indentation
+	fn scan_use(&mut self, after: (usize, &str), tree: &UseTree, prefix: &str) {
 		let is_eyre_path = matches!(prefix, "eyre" | "color_eyre::eyre");
 		match tree {
 			UseTree::Path(path) => {
 				let prefix = if prefix.is_empty() { path.ident.to_string() } else { format!("{prefix}::{}", path.ident) };
-				self.scan_use(content, use_item, &path.tree, &prefix);
+				self.scan_use(after, &path.tree, &prefix);
 			}
 			UseTree::Name(name) if name.ident == "bail" => self.bail_imported = true,
 			UseTree::Rename(rename) if rename.rename == "bail" => self.bail_imported = true,
 			UseTree::Glob(_) if is_eyre_path => self.bail_imported = true,
-			UseTree::Name(name) if name.ident == "eyre" && is_eyre_path && self.eyre_import.is_none() => {
-				let start = span_to_byte(content, use_item.span().start()).expect("span from the parsed content");
-				let end = span_to_byte(content, use_item.span().end()).expect("span from the parsed content");
-				let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
-				let indent = content[line_start..start].chars().take_while(|c| c.is_whitespace()).collect();
-				self.eyre_import = Some((end, indent, prefix.to_string()));
-			}
+			UseTree::Name(name) if name.ident == "eyre" && is_eyre_path && self.eyre_import.is_none() => self.eyre_import = Some((after.0, after.1.to_string(), prefix.to_string())),
 			UseTree::Group(group) =>
 				for item in &group.items {
-					self.scan_use(content, use_item, item, prefix);
+					self.scan_use(after, item, prefix);
 				},
 			UseTree::Name(_) | UseTree::Rename(_) | UseTree::Glob(_) => {}
 		}
