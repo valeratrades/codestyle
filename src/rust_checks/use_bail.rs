@@ -1,27 +1,72 @@
-//! Lint to replace `return Err(eyre!(...))` with `bail!(...)`.
-//!
-//! This check detects patterns like `return Err(eyre!("message"))` and suggests
-//! using `bail!("message")` instead, adding the import if needed.
+//! Lint to replace `return Err(eyre!(...))` with `bail!(...)`, importing `bail` where `eyre` is imported.
 
 use std::{collections::HashSet, path::Path};
 
-use proc_macro2::Span;
-use syn::{Expr, ExprCall, ExprMacro, ExprReturn, ItemUse, Macro, UseTree, spanned::Spanned, visit::Visit};
+use syn::{Block, Expr, ExprCall, ExprMacro, ExprReturn, Item, ItemMod, ItemUse, Macro, Stmt, UseTree, spanned::Spanned, visit::Visit};
 
 use super::{Fix, Violation, path_rewrite::span_to_byte, skip::SkipVisitor};
 
 const RULE: &str = "use-bail";
 pub fn check(path: &Path, content: &str, file: &syn::File) -> Vec<Violation> {
-	let visitor = UseBailVisitor::new(path, content, file);
+	let visitor = UseBailVisitor {
+		path_str: path.display().to_string(),
+		content,
+		violations: Vec::new(),
+		seen_spans: HashSet::new(),
+		scopes: vec![Scope::of(content, true, file.items.iter())],
+	};
 	let mut skip_visitor = SkipVisitor::for_rule(visitor, content, RULE);
 	skip_visitor.visit_file(file);
 	skip_visitor.inner.violations
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ErrorCrate {
-	Eyre,
-	ColorEyre,
+/// What a module or block brings into scope by its own `use` items. Blocks see their enclosing scopes up to the nearest module; a module sees none.
+struct Scope {
+	is_module: bool,
+	bail_imported: bool,
+	/// `(byte after the \`use\` that brings in \`eyre!\`, its indentation, its path prefix)`
+	eyre_import: Option<(usize, String, String)>,
+}
+
+impl Scope {
+	fn of<'i>(content: &str, is_module: bool, items: impl Iterator<Item = &'i Item>) -> Self {
+		let mut scope = Self {
+			is_module,
+			bail_imported: false,
+			eyre_import: None,
+		};
+		for item in items {
+			if let Item::Use(use_item) = item {
+				scope.scan_use(content, use_item, &use_item.tree, "");
+			}
+		}
+		scope
+	}
+
+	fn scan_use(&mut self, content: &str, use_item: &ItemUse, tree: &UseTree, prefix: &str) {
+		let is_eyre_path = matches!(prefix, "eyre" | "color_eyre::eyre");
+		match tree {
+			UseTree::Path(path) => {
+				let prefix = if prefix.is_empty() { path.ident.to_string() } else { format!("{prefix}::{}", path.ident) };
+				self.scan_use(content, use_item, &path.tree, &prefix);
+			}
+			UseTree::Name(name) if name.ident == "bail" => self.bail_imported = true,
+			UseTree::Rename(rename) if rename.rename == "bail" => self.bail_imported = true,
+			UseTree::Glob(_) if is_eyre_path => self.bail_imported = true,
+			UseTree::Name(name) if name.ident == "eyre" && is_eyre_path && self.eyre_import.is_none() => {
+				let start = span_to_byte(content, use_item.span().start()).expect("span from the parsed content");
+				let end = span_to_byte(content, use_item.span().end()).expect("span from the parsed content");
+				let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
+				let indent = content[line_start..start].chars().take_while(|c| c.is_whitespace()).collect();
+				self.eyre_import = Some((end, indent, prefix.to_string()));
+			}
+			UseTree::Group(group) =>
+				for item in &group.items {
+					self.scan_use(content, use_item, item, prefix);
+				},
+			UseTree::Name(_) | UseTree::Rename(_) | UseTree::Glob(_) => {}
+		}
+	}
 }
 
 struct UseBailVisitor<'a> {
@@ -29,148 +74,32 @@ struct UseBailVisitor<'a> {
 	content: &'a str,
 	violations: Vec<Violation>,
 	seen_spans: HashSet<(usize, usize)>,
-	/// Which error crate is being used (eyre, color_eyre, anyhow)
-	error_crate: Option<ErrorCrate>,
-	/// Whether bail is already imported
-	bail_imported: bool,
-	/// The byte position where we can insert an import (end of first use statement for the crate)
-	import_insert_position: Option<usize>,
-	/// The prefix to use for bail import (e.g., "eyre", "color_eyre::eyre", "anyhow")
-	import_prefix: Option<String>,
+	scopes: Vec<Scope>,
 }
 
-impl<'a> UseBailVisitor<'a> {
-	fn new(path: &Path, content: &'a str, file: &syn::File) -> Self {
-		let mut visitor = Self {
-			path_str: path.display().to_string(),
-			content,
-			violations: Vec::default(),
-			seen_spans: HashSet::default(),
-			error_crate: None,
-			bail_imported: false,
-			import_insert_position: None,
-			import_prefix: None,
-		};
-
-		// First pass: scan imports to understand what error crate is used
-		visitor.scan_imports(file);
-
-		visitor
-	}
-
-	fn scan_imports(&mut self, file: &syn::File) {
-		for item in &file.items {
-			if let syn::Item::Use(use_item) = item {
-				self.check_use_for_error_crate(use_item);
-			}
-		}
-	}
-
-	fn check_use_for_error_crate(&mut self, use_item: &ItemUse) {
-		self.check_use_tree_for_error_crate(&use_item.tree, "", use_item.span());
-	}
-
-	fn check_use_tree_for_error_crate(&mut self, tree: &UseTree, prefix: &str, span: Span) {
-		match tree {
-			UseTree::Path(path) => {
-				let ident = path.ident.to_string();
-				let new_prefix = if prefix.is_empty() { ident.clone() } else { format!("{prefix}::{ident}") };
-
-				// Check if this is an error crate import
-				if ident == "eyre" && prefix.is_empty() {
-					self.error_crate = Some(ErrorCrate::Eyre);
-					self.import_prefix = Some("eyre".to_string());
-					self.record_import_position(span);
-				} else if ident == "color_eyre" && prefix.is_empty() {
-					self.error_crate = Some(ErrorCrate::ColorEyre);
-					self.import_prefix = Some("color_eyre::eyre".to_string());
-					self.record_import_position(span);
-				}
-
-				self.check_use_tree_for_error_crate(&path.tree, &new_prefix, span);
-			}
-			UseTree::Name(name) =>
-				if name.ident == "bail" {
-					self.bail_imported = true;
-				},
-			UseTree::Rename(rename) =>
-				if rename.ident == "bail" {
-					self.bail_imported = true;
-				},
-			UseTree::Glob(_) => {
-				// Glob import might include bail
-				self.bail_imported = true;
-			}
-			UseTree::Group(group) =>
-				for item in &group.items {
-					self.check_use_tree_for_error_crate(item, prefix, span);
-				},
-		}
-	}
-
-	fn record_import_position(&mut self, span: Span) {
-		if self.import_insert_position.is_none() {
-			// Find the end of this use statement in the source
-			let start_line = span.start().line;
-			let mut pos = 0;
-			let mut current_line = 1;
-
-			for (i, ch) in self.content.char_indices() {
-				if current_line == start_line {
-					// Find the semicolon ending this use statement
-					if ch == ';' {
-						pos = i + 1;
-						break;
-					}
-				}
-				if ch == '\n' {
-					current_line += 1;
-				}
-			}
-
-			if pos > 0 {
-				self.import_insert_position = Some(pos);
-			}
-		}
-	}
-
+impl UseBailVisitor<'_> {
 	fn check_return_err(&mut self, return_expr: &ExprReturn) {
 		let Some(ref expr) = return_expr.expr else {
 			return;
 		};
-
-		// Check if it's Err(...)
 		let Expr::Call(call) = expr.as_ref() else {
 			return;
 		};
-
 		if !is_err_call(call) {
 			return;
 		}
-
-		// Check if the argument is eyre!(...) or anyhow!(...)
-		let Some(first_arg) = call.args.first() else {
+		let Some(Expr::Macro(macro_expr)) = call.args.first() else {
 			return;
 		};
-
-		let Expr::Macro(macro_expr) = first_arg else {
-			return;
-		};
-
 		let macro_name = get_macro_name(&macro_expr.mac);
 		if macro_name != "eyre" {
 			return;
 		}
 
-		// Deduplicate
 		let key = (return_expr.span().start().line, return_expr.span().start().column);
-		if self.seen_spans.contains(&key) {
+		if !self.seen_spans.insert(key) {
 			return;
 		}
-		self.seen_spans.insert(key);
-
-		// Create the fix
-		let fix = self.create_fix(return_expr, macro_expr);
 
 		self.violations.push(Violation {
 			rule: RULE,
@@ -179,48 +108,57 @@ impl<'a> UseBailVisitor<'a> {
 			line: return_expr.span().start().line,
 			column: return_expr.span().start().column,
 			detail: Some(format!("`return Err({macro_name}!(...))`")),
-			fix,
+			fix: self.create_fix(return_expr, macro_expr),
 		});
 	}
 
 	fn create_fix(&self, return_expr: &ExprReturn, macro_expr: &ExprMacro) -> Option<Fix> {
-		// Get the macro content (everything inside eyre!(...))
-		let macro_content = macro_expr.mac.tokens.to_string();
+		let byte = |pos| span_to_byte(self.content, pos).expect("span from the parsed content");
+		let delim = macro_expr.mac.delimiter.span();
+		let args = &self.content[byte(delim.open().end())..byte(delim.close().start())];
+		let return_start = byte(return_expr.span().start());
+		let return_end = byte(return_expr.span().end());
 
-		// Calculate byte positions for the return statement
-		let return_start = span_to_byte(self.content, return_expr.span().start())?;
-		let return_end = span_to_byte(self.content, return_expr.span().end())?;
-
-		// Build the replacement
-		let bail_call = format!("bail!({macro_content})");
-
-		// If bail is not imported and we know where to add the import, we need a more complex fix
-		// For now, just replace the return statement - we'll handle imports in a second pass
-		if !self.bail_imported
-			&& let Some(import_pos) = self.import_insert_position
-		{
-			// We need to add the import
-			let import_prefix = self.import_prefix.as_ref()?;
-			let import_stmt = format!("\nuse {import_prefix}::bail;");
-
-			// We can only do one fix at a time, so we need to combine them
-			// Since the import comes before the return statement, we'll create a fix
-			// that modifies from import position to return end
-			if import_pos < return_start {
-				let between_content = &self.content[import_pos..return_start];
-				let replacement = format!("{import_stmt}{between_content}{bail_call}");
-				return Some(Fix {
-					start_byte: import_pos,
-					end_byte: return_end,
-					replacement,
-				});
-			}
+		if macro_expr.mac.path.segments.len() > 1 {
+			let path = &self.content[byte(macro_expr.mac.path.span().start())..byte(macro_expr.mac.path.span().end())];
+			let path = path.strip_suffix("eyre").expect("last segment is `eyre`");
+			return Some(Fix {
+				start_byte: return_start,
+				end_byte: return_end,
+				replacement: format!("{path}bail!({args})"),
+			});
 		}
 
-		Some(Fix {
-			start_byte: return_start,
-			end_byte: return_end,
-			replacement: bail_call,
+		let bail_call = format!("bail!({args})");
+		let mut visible = Vec::new();
+		for scope in self.scopes.iter().rev() {
+			visible.push(scope);
+			if scope.is_module {
+				break;
+			}
+		}
+		if visible.iter().any(|scope| scope.bail_imported) {
+			return Some(Fix {
+				start_byte: return_start,
+				end_byte: return_end,
+				replacement: bail_call,
+			});
+		}
+		// `eyre!` reaching here through a glob or `#[macro_use]` leaves no place known to import `bail` into
+		let (import_at, indent, prefix) = visible.iter().find_map(|scope| scope.eyre_import.as_ref())?;
+		let import = format!("\n{indent}use {prefix}::bail;");
+		Some(if *import_at < return_start {
+			Fix {
+				start_byte: *import_at,
+				end_byte: return_end,
+				replacement: format!("{import}{}{bail_call}", &self.content[*import_at..return_start]),
+			}
+		} else {
+			Fix {
+				start_byte: return_start,
+				end_byte: *import_at,
+				replacement: format!("{bail_call}{}{import}", &self.content[return_end..*import_at]),
+			}
 		})
 	}
 }
@@ -229,6 +167,25 @@ impl<'a> Visit<'a> for UseBailVisitor<'a> {
 	fn visit_expr_return(&mut self, node: &'a ExprReturn) {
 		self.check_return_err(node);
 		syn::visit::visit_expr_return(self, node);
+	}
+
+	fn visit_item_mod(&mut self, node: &'a ItemMod) {
+		let Some((_, items)) = &node.content else {
+			return;
+		};
+		self.scopes.push(Scope::of(self.content, true, items.iter()));
+		syn::visit::visit_item_mod(self, node);
+		self.scopes.pop();
+	}
+
+	fn visit_block(&mut self, node: &'a Block) {
+		let items = node.stmts.iter().filter_map(|stmt| match stmt {
+			Stmt::Item(item) => Some(item),
+			_ => None,
+		});
+		self.scopes.push(Scope::of(self.content, false, items));
+		syn::visit::visit_block(self, node);
+		self.scopes.pop();
 	}
 }
 
